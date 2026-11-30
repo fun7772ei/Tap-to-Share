@@ -5,10 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
+import android.nfc.NfcAdapter
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.util.Log
 import androidx.activity.OnBackPressedCallback
@@ -42,6 +44,7 @@ class ShareSheetActivity : AppCompatActivity() {
         private const val TAG = "TapToShare"
         private const val MAX_NFC_NDEF_BYTES = 28_000
         private const val IDLE_TIMEOUT_MS = 90_000L
+        private const val P2P_ABORT_GRACE_MS = 180L
         private const val MAX_FOLDER_FILES = 500
         private const val MAX_FOLDER_DEPTH = 16
         private const val STATE_INTENT_HANDLED = "state_intent_handled"
@@ -77,6 +80,8 @@ class ShareSheetActivity : AppCompatActivity() {
     private lateinit var stage: TransferStageView
 
     private var activeServer: LocalFileServer? = null
+    @Volatile
+    private var serverAbortedWithClientsAtMs = 0L
     private var prepareJob: Job? = null
     private var setupJob: Job? = null
     private var idleTimeoutJob: Job? = null
@@ -103,6 +108,7 @@ class ShareSheetActivity : AppCompatActivity() {
     private var activeHistoryUriString: String? = null
     private var activeHistoryMime: String? = null
     private var activeHistoryTextPayload: String? = null
+    private var activeReadyRouteTag = "NFC"
 
     private val cancelReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -201,6 +207,15 @@ class ShareSheetActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        when (intent.action) {
+            NfcAdapter.ACTION_NDEF_DISCOVERED,
+            NfcAdapter.ACTION_TECH_DISCOVERED,
+            NfcAdapter.ACTION_TAG_DISCOVERED -> {
+                Log.d(TAG, "Absorbed unexpected NFC intent in ShareSheetActivity: ${intent.action}")
+                nfcController.onUnexpectedTagIntent()
+                return
+            }
+        }
         setIntent(intent)
         intentHandled = true
         handleIntent(intent)
@@ -233,12 +248,14 @@ class ShareSheetActivity : AppCompatActivity() {
         prepareJob?.cancel()
         setupJob?.cancel()
         idleTimeoutJob?.cancel()
-        activeServer?.stop()
+        stopActiveServerAndRecordAbort()
         nfcController.release()
         TransferForegroundService.stop(this)
         uiScope.cancel()
+        val graceMs = remainingP2pAbortGraceMs()
         val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         cleanupScope.launch {
+            if (graceMs > 0L) delay(graceMs)
             runCatching { p2pController.cleanupGroup() }
             p2pController.close()
             cleanupScope.cancel()
@@ -457,6 +474,7 @@ class ShareSheetActivity : AppCompatActivity() {
             }
 
             lastPayloadJson = candidateJson
+            activeReadyRouteTag = "NFC"
             nfcController.startBroadcast(candidateJson, lastPayloadSummary)
 
             HapticFeedbackEngine.playReadyTick(this)
@@ -630,7 +648,7 @@ class ShareSheetActivity : AppCompatActivity() {
             return
         }
 
-        cleanupActiveTransfer()
+        cleanupActiveTransfer(cleanupP2p = false)
         transferFinished = false
         isShortTextMode = false
 
@@ -699,6 +717,7 @@ class ShareSheetActivity : AppCompatActivity() {
             return
         }
 
+        nfcController.enterPreparingMute()
         stage.setPhasePreparing("送信を準備しています...", "")
         stage.configureActions(closeText = "キャンセル") { cancelAndClose() }
         TransferForegroundService.start(this, "Tap to Share 送信待機", summaryLabel)
@@ -726,7 +745,16 @@ class ShareSheetActivity : AppCompatActivity() {
                             val fLabel = "${prog.fileIndex + 1}/${prog.fileCount}: ${prog.fileName} • ${
                                 UiHelpers.formatBytes(prog.transferredBytes)
                             } / ${UiHelpers.formatBytes(prog.totalBytes)}"
-                            stage.updateProgress(frac, speedStr, fLabel, "AES-GCM")
+                            val remoteIp = activeServer?.lastClientIp
+                            val routePrefix = when {
+                                remoteIp != null && (
+                                    NetworkAddressValidator.sameIpv4Subnet24(remoteIp, activeP2pGoIp) ||
+                                        remoteIp.startsWith("192.168.49.")
+                                    ) -> "P2P"
+                                remoteIp != null -> "LAN"
+                                else -> activeReadyRouteTag
+                            }
+                            stage.updateProgress(frac, speedStr, fLabel, "$routePrefix • 暗号化")
                             TransferForegroundService.updateProgress(
                                 this@ShareSheetActivity,
                                 "Tap to Share 送信中",
@@ -744,6 +772,11 @@ class ShareSheetActivity : AppCompatActivity() {
                             ) "P2P" else "LAN"
                             onFileTransferDone()
                         }
+                    },
+                    onClientAborted = { _ ->
+                        runOnUiThread {
+                            onReceiverAborted()
+                        }
                     }
                 )
 
@@ -751,10 +784,21 @@ class ShareSheetActivity : AppCompatActivity() {
                 val port = server.start(uiScope)
 
                 val wifiSnap = WifiStatusChecker.capture(this@ShareSheetActivity)
-                val p2pGroup = p2pController.createDirectGroup()
-                activeP2pGoIp = p2pGroup.goIp
+                val canUseLan = settings.preferLanFirst && !forceP2p && !wifiSnap.wlanIpv4.isNullOrBlank()
+                val p2pGroup = try {
+                    p2pController.createDirectGroup()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (canUseLan) {
+                        Log.w(TAG, "P2P createGroup failed (${e.message}); falling back to LAN-only")
+                        null
+                    } else {
+                        throw e
+                    }
+                }
+                activeP2pGoIp = p2pGroup?.goIp
 
-                val useLan = settings.preferLanFirst && !forceP2p && !wifiSnap.wlanIpv4.isNullOrBlank()
                 val payload = TapPayload(
                     v = 2,
                     t = "file",
@@ -765,22 +809,27 @@ class ShareSheetActivity : AppCompatActivity() {
                     isLargeText = isLargeText,
                     tok = token,
                     key = keyB64,
-                    lanIp = if (useLan) wifiSnap.wlanIpv4 else null,
+                    lanIp = if (canUseLan) wifiSnap.wlanIpv4 else null,
                     port = port,
-                    p2pSsid = p2pGroup.ssid,
-                    p2pPass = p2pGroup.passphrase,
-                    p2pIp = p2pGroup.goIp,
-                    p2pFreq = p2pGroup.frequency,
+                    p2pSsid = p2pGroup?.ssid,
+                    p2pPass = p2pGroup?.passphrase,
+                    p2pIp = p2pGroup?.goIp,
+                    p2pFreq = p2pGroup?.frequency ?: 0,
                     forceP2p = forceP2p
                 )
 
                 val json = payload.toJson()
                 lastPayloadJson = json
+                val (routeTag, readyDetail) = when {
+                    p2pGroup != null && canUseLan -> "LAN / P2P" to ""
+                    p2pGroup != null -> "P2P" to ""
+                    else -> "LAN" to "同一Wi-Fi（LAN）のみで待機中"
+                }
+                activeReadyRouteTag = routeTag
                 nfcController.startBroadcast(json, summaryLabel)
 
                 HapticFeedbackEngine.playReadyTick(this@ShareSheetActivity)
-                val routeTag = if (useLan) "LAN / P2P" else "P2P"
-                stage.setPhaseReady("相手端末の背面をかざしてください", "", routeTag)
+                stage.setPhaseReady("相手端末の背面をかざしてください", readyDetail, routeTag)
                 stage.configureActions(closeText = "キャンセル") { cancelAndClose() }
 
                 startIdleTimeout()
@@ -894,6 +943,24 @@ class ShareSheetActivity : AppCompatActivity() {
         }
     }
 
+    private fun onReceiverAborted() {
+        if (transferFinished || isClosing || isFinishing) return
+        idleTimeoutJob?.cancel()
+        TransferForegroundService.stop(this)
+        HapticFeedbackEngine.playError(this)
+        SoundEffectEngine.playErrorTone(this)
+        stage.showError(
+            pillText = "受信側でキャンセルされました",
+            message = "相手端末で受信がキャンセルされたか、接続が切断されました"
+        )
+        stage.configureActions(
+            primary = if (lastPayloadJson != null) StageAction("もう一度") { rearmNfc() } else null,
+            closeText = "閉じる",
+            onClose = { cancelAndClose() }
+        )
+        startIdleTimeout()
+    }
+
     private fun onFileTransferDone() {
         if (transferFinished) return
         transferFinished = true
@@ -949,7 +1016,8 @@ class ShareSheetActivity : AppCompatActivity() {
         transferFinished = false
         nfcController.startBroadcast(json, lastPayloadSummary)
         HapticFeedbackEngine.playReadyTick(this)
-        stage.setPhaseReady("相手端末の背面をかざしてください", "", "NFC")
+        val detail = if (activeReadyRouteTag == "LAN") "同一Wi-Fi（LAN）のみで待機中" else ""
+        stage.setPhaseReady("相手端末の背面をかざしてください", detail, activeReadyRouteTag)
         stage.configureActions(closeText = "キャンセル") { cancelAndClose() }
         if (!isShortTextMode) {
             startIdleTimeout()
@@ -964,22 +1032,44 @@ class ShareSheetActivity : AppCompatActivity() {
         stage.configureActions(closeText = "閉じる") { cancelAndClose() }
     }
 
-    private fun cleanupActiveTransfer() {
+    private fun stopActiveServerAndRecordAbort() {
+        val srv = activeServer ?: return
+        val hadClients = srv.hasActiveClients()
+        srv.stop()
+        activeServer = null
+        if (hadClients) {
+            serverAbortedWithClientsAtMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    private fun remainingP2pAbortGraceMs(): Long {
+        val abortedAt = serverAbortedWithClientsAtMs
+        if (abortedAt <= 0L) return 0L
+        serverAbortedWithClientsAtMs = 0L
+        return maxOf(0L, P2P_ABORT_GRACE_MS - (SystemClock.elapsedRealtime() - abortedAt))
+    }
+
+    private fun cleanupActiveTransfer(cleanupP2p: Boolean = true) {
         pendingWifiRetry = null
         prepareJob?.cancel()
         setupJob?.cancel()
         idleTimeoutJob?.cancel()
-        activeServer?.stop()
-        activeServer = null
+        stopActiveServerAndRecordAbort()
         TransferForegroundService.stop(this)
-        uiScope.launch { p2pController.cleanupGroup() }
+        if (cleanupP2p) {
+            val graceMs = remainingP2pAbortGraceMs()
+            uiScope.launch {
+                if (graceMs > 0L) delay(graceMs)
+                p2pController.cleanupGroup()
+            }
+        }
     }
 
     private fun cancelAndClose() {
         autoCloseHandler.removeCallbacksAndMessages(null)
         demoJob?.cancel()
         nfcController.stopBroadcast()
-        cleanupActiveTransfer()
+        cleanupActiveTransfer(cleanupP2p = false)
         finishAnimated()
     }
 

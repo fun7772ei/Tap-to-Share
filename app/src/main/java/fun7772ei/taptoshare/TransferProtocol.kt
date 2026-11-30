@@ -6,8 +6,11 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -33,6 +36,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 object NetworkAddressValidator {
     fun isPrivateIpv4(ip: String?): Boolean {
@@ -263,9 +267,11 @@ object WifiStatusChecker {
             isValidated = isValidated,
             isActiveWifi = isActiveWifi,
             wlanIpv4 = findInterfaceIpv4(listOf("wlan", "eth")),
-            p2pIpv4 = findInterfaceIpv4(listOf("p2p")) ?: findIpv4ByAddressPrefix("192.168.49.")
+            p2pIpv4 = findP2pIpv4()
         )
     }
+
+    fun findP2pIpv4(): String? = findInterfaceIpv4(listOf("p2p")) ?: findIpv4ByAddressPrefix("192.168.49.")
 
     fun findInterfaceIpv4(prefix: String): String? = findInterfaceIpv4(listOf(prefix))
 
@@ -321,6 +327,7 @@ class LocalFileServer(
     private val streamOpener: (SharedItem) -> InputStream,
     private val onProgress: (TransferProgress) -> Unit = {},
     private val onClientDone: (String) -> Unit = {},
+    private val onClientAborted: (String) -> Unit = {},
     private val onStatus: (String) -> Unit = {}
 ) {
     companion object {
@@ -338,6 +345,7 @@ class LocalFileServer(
             isLargeText: Boolean = false,
             onProgress: (TransferProgress) -> Unit = {},
             onClientDone: (String) -> Unit = {},
+            onClientAborted: (String) -> Unit = {},
             onStatus: (String) -> Unit = {}
         ): LocalFileServer {
             val appCtx = context.applicationContext
@@ -357,6 +365,7 @@ class LocalFileServer(
                 },
                 onProgress = onProgress,
                 onClientDone = onClientDone,
+                onClientAborted = onClientAborted,
                 onStatus = onStatus
             )
         }
@@ -366,6 +375,13 @@ class LocalFileServer(
     private var acceptJob: Job? = null
     private val activeClients: MutableSet<Socket> =
         Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
+
+    @Volatile
+    private var stopped = false
+
+    @Volatile
+    var lastClientIp: String? = null
+        private set
 
     private val totalBatchBytes: Long = items.sumOf { maxOf(0L, it.size) }
     private val lock = Any()
@@ -378,6 +394,7 @@ class LocalFileServer(
 
     fun start(scope: CoroutineScope): Int {
         stop()
+        stopped = false
         val ss = ServerSocket().apply {
             reuseAddress = true
             bind(InetSocketAddress(0))
@@ -447,6 +464,7 @@ class LocalFileServer(
                 onStatus("Rejected $remote (bad token)")
                 return
             }
+            lastClientIp = remote
 
             when {
                 method == "GET" && path == "/manifest" -> {
@@ -485,24 +503,32 @@ class LocalFileServer(
                         return
                     }
 
-                    openedStream.use { input ->
-                        val headers = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
-                        out.write(headers.toByteArray(Charsets.US_ASCII))
-                        out.flush()
+                    try {
+                        openedStream.use { input ->
+                            val headers = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+                            out.write(headers.toByteArray(Charsets.US_ASCII))
+                            out.flush()
 
-                        BufferedInputStream(input, 65536).use { bis ->
-                            ChunkCrypto.writeEncryptedStream(
-                                keyBytes = keyBytes,
-                                input = bis,
-                                output = out,
-                                context = ChunkCrypto.CONTEXT_FILE,
-                                fileIndex = idx
-                            ) { delta ->
-                                reportServerProgress(idx, item.name, delta)
+                            BufferedInputStream(input, 65536).use { bis ->
+                                ChunkCrypto.writeEncryptedStream(
+                                    keyBytes = keyBytes,
+                                    input = bis,
+                                    output = out,
+                                    context = ChunkCrypto.CONTEXT_FILE,
+                                    fileIndex = idx
+                                ) { delta ->
+                                    reportServerProgress(idx, item.name, delta)
+                                }
                             }
                         }
+                        out.flush()
+                    } catch (e: IOException) {
+                        if (!stopped) {
+                            Log.w(TAG, "Client aborted file transfer from $remote: ${e.message}")
+                            onClientAborted(e.message ?: "disconnected")
+                        }
+                        throw e
                     }
-                    out.flush()
                     emitFinalItemProgress(idx, item.name)
                 }
 
@@ -554,7 +580,10 @@ class LocalFileServer(
         out.flush()
     }
 
+    fun hasActiveClients(): Boolean = activeClients.isNotEmpty()
+
     fun stop() {
+        stopped = true
         acceptJob?.cancel()
         acceptJob = null
         runCatching { serverSocket?.close() }
@@ -562,6 +591,7 @@ class LocalFileServer(
         val snapshot = activeClients.toList()
         activeClients.clear()
         for (client in snapshot) {
+            runCatching { client.setSoLinger(true, 0) }
             runCatching { client.close() }
         }
     }
@@ -760,6 +790,29 @@ object LocalFileClient {
         )
     }
 
+    private suspend inline fun <T> withSocketCancel(
+        sock: Socket,
+        crossinline block: (Socket) -> T
+    ): T = coroutineScope {
+        val finished = AtomicBoolean(false)
+        val watcher = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!finished.get()) {
+                    runCatching { sock.setSoLinger(true, 0) }
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        try {
+            sock.use { s -> block(s) }
+        } finally {
+            finished.set(true)
+            watcher.cancel()
+        }
+    }
+
     private suspend fun fetchManifest(
         host: String,
         port: Int,
@@ -769,62 +822,55 @@ object LocalFileClient {
         connectTimeoutMs: Int
     ): TransferManifest {
         val sock = openBoundOrFallbackSocket(host, port, bindLocalIp, connectTimeoutMs)
-        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
-            if (cause != null) runCatching { sock.close() }
-        }
-        try {
-            sock.use { s ->
-                s.soTimeout = 15_000
-                s.tcpNoDelay = true
-                val req = "GET /manifest?tok=$token HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n"
-                s.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
-                s.getOutputStream().flush()
+        return withSocketCancel(sock) { s ->
+            s.soTimeout = 15_000
+            s.tcpNoDelay = true
+            val req = "GET /manifest?tok=$token HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n"
+            s.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+            s.getOutputStream().flush()
 
-                val rawIn = BufferedInputStream(s.getInputStream(), 16384)
-                val headers = readHeaderLines(rawIn)
-                val status = headers.firstOrNull() ?: throw IOException("Empty HTTP response")
-                if (!status.contains(" 200 ")) throw IOException("Manifest HTTP error: $status")
+            val rawIn = BufferedInputStream(s.getInputStream(), 16384)
+            val headers = readHeaderLines(rawIn)
+            val status = headers.firstOrNull() ?: throw IOException("Empty HTTP response")
+            if (!status.contains(" 200 ")) throw IOException("Manifest HTTP error: $status")
 
-                val contentLength = parseContentLength(headers)
-                if (contentLength > MAX_MANIFEST_BYTES) {
-                    throw IOException("Manifest exceeds size limit: $contentLength bytes (max=$MAX_MANIFEST_BYTES)")
-                }
-                val encBytes = if (contentLength >= 0) {
-                    val buf = ByteArray(contentLength.toInt())
-                    var off = 0
-                    while (off < buf.size) {
-                        val n = rawIn.read(buf, off, buf.size - off)
-                        if (n < 0) break
-                        off += n
-                    }
-                    buf.copyOf(off)
-                } else {
-                    val baos = ByteArrayOutputStream()
-                    val chunk = ByteArray(8192)
-                    var totalRead = 0
-                    while (true) {
-                        val n = rawIn.read(chunk)
-                        if (n < 0) break
-                        totalRead += n
-                        if (totalRead > MAX_MANIFEST_BYTES) {
-                            throw IOException("Manifest exceeds size limit (max=$MAX_MANIFEST_BYTES)")
-                        }
-                        baos.write(chunk, 0, n)
-                    }
-                    baos.toByteArray()
-                }
-                val plainJson = String(
-                    ChunkCrypto.decryptBytes(
-                        keyBytes,
-                        encBytes,
-                        ChunkCrypto.buildAad(ChunkCrypto.CONTEXT_MANIFEST)
-                    ),
-                    Charsets.UTF_8
-                )
-                return TransferManifest.fromJson(plainJson)
+            val contentLength = parseContentLength(headers)
+            if (contentLength > MAX_MANIFEST_BYTES) {
+                throw IOException("Manifest exceeds size limit: $contentLength bytes (max=$MAX_MANIFEST_BYTES)")
             }
-        } finally {
-            cancelHandle.dispose()
+            val encBytes = if (contentLength >= 0) {
+                val buf = ByteArray(contentLength.toInt())
+                var off = 0
+                while (off < buf.size) {
+                    val n = rawIn.read(buf, off, buf.size - off)
+                    if (n < 0) break
+                    off += n
+                }
+                buf.copyOf(off)
+            } else {
+                val baos = ByteArrayOutputStream()
+                val chunk = ByteArray(8192)
+                var totalRead = 0
+                while (true) {
+                    val n = rawIn.read(chunk)
+                    if (n < 0) break
+                    totalRead += n
+                    if (totalRead > MAX_MANIFEST_BYTES) {
+                        throw IOException("Manifest exceeds size limit (max=$MAX_MANIFEST_BYTES)")
+                    }
+                    baos.write(chunk, 0, n)
+                }
+                baos.toByteArray()
+            }
+            val plainJson = String(
+                ChunkCrypto.decryptBytes(
+                    keyBytes,
+                    encBytes,
+                    ChunkCrypto.buildAad(ChunkCrypto.CONTEXT_MANIFEST)
+                ),
+                Charsets.UTF_8
+            )
+            TransferManifest.fromJson(plainJson)
         }
     }
 
@@ -840,35 +886,28 @@ object LocalFileClient {
         onChunkPlainBytes: (Long) -> Unit
     ): Long {
         val sock = openBoundOrFallbackSocket(host, port, bindLocalIp, connectTimeoutMs)
-        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
-            if (cause != null) runCatching { sock.close() }
-        }
-        try {
-            sock.use { s ->
-                s.soTimeout = 30_000
-                s.receiveBufferSize = 256 * 1024
-                s.tcpNoDelay = true
+        return withSocketCancel(sock) { s ->
+            s.soTimeout = 30_000
+            s.receiveBufferSize = 256 * 1024
+            s.tcpNoDelay = true
 
-                val req = "GET /file/$index?tok=$token HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n"
-                s.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
-                s.getOutputStream().flush()
+            val req = "GET /file/$index?tok=$token HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\n\r\n"
+            s.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+            s.getOutputStream().flush()
 
-                val rawIn = BufferedInputStream(s.getInputStream(), 65536)
-                val headers = readHeaderLines(rawIn)
-                val status = headers.firstOrNull() ?: throw IOException("Empty HTTP response")
-                if (!status.contains(" 200 ")) throw IOException("File HTTP error: $status")
+            val rawIn = BufferedInputStream(s.getInputStream(), 65536)
+            val headers = readHeaderLines(rawIn)
+            val status = headers.firstOrNull() ?: throw IOException("Empty HTTP response")
+            if (!status.contains(" 200 ")) throw IOException("File HTTP error: $status")
 
-                return ChunkCrypto.readEncryptedStream(
-                    keyBytes = keyBytes,
-                    input = rawIn,
-                    output = output,
-                    context = ChunkCrypto.CONTEXT_FILE,
-                    fileIndex = index,
-                    onChunkPlainBytes = onChunkPlainBytes
-                )
-            }
-        } finally {
-            cancelHandle.dispose()
+            ChunkCrypto.readEncryptedStream(
+                keyBytes = keyBytes,
+                input = rawIn,
+                output = output,
+                context = ChunkCrypto.CONTEXT_FILE,
+                fileIndex = index,
+                onChunkPlainBytes = onChunkPlainBytes
+            )
         }
     }
 
@@ -880,20 +919,13 @@ object LocalFileClient {
         connectTimeoutMs: Int
     ) {
         val sock = openBoundOrFallbackSocket(host, port, bindLocalIp, connectTimeoutMs)
-        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
-            if (cause != null) runCatching { sock.close() }
-        }
-        try {
-            sock.use { s ->
-                s.soTimeout = 5_000
-                val req = "POST /done?tok=$token HTTP/1.1\r\nHost: $host:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                s.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
-                s.getOutputStream().flush()
-                val rawIn = BufferedInputStream(s.getInputStream(), 1024)
-                readHeaderLines(rawIn)
-            }
-        } finally {
-            cancelHandle.dispose()
+        withSocketCancel(sock) { s ->
+            s.soTimeout = 5_000
+            val req = "POST /done?tok=$token HTTP/1.1\r\nHost: $host:$port\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            s.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
+            s.getOutputStream().flush()
+            val rawIn = BufferedInputStream(s.getInputStream(), 1024)
+            readHeaderLines(rawIn)
         }
     }
 

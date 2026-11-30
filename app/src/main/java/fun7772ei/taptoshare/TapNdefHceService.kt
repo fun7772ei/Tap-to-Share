@@ -75,6 +75,7 @@ class TapNdefHceService : HostApduService() {
         selectedFile = SelectedFile.NONE
         completedReadInSession = false
         sessionNdefBytes = payload
+        NdefPayloadStore.markHceSessionActive()
         Log.d(TAG, "SELECT_AID ok payloadBytes=${payload.size}")
         return SW_OK
     }
@@ -92,10 +93,12 @@ class TapNdefHceService : HostApduService() {
         return when {
             fid1 == 0xE1 && fid2 == 0x03 -> {
                 selectedFile = SelectedFile.CC
+                NdefPayloadStore.markHceSessionActive()
                 SW_OK
             }
             fid1 == 0xE1 && fid2 == 0x04 -> {
                 selectedFile = SelectedFile.NDEF
+                NdefPayloadStore.markHceSessionActive()
                 SW_OK
             }
             else -> {
@@ -141,6 +144,7 @@ class TapNdefHceService : HostApduService() {
             Log.d(TAG, "NDEF_READ_COMPLETE bytes=${fileBytes.size} count=$count")
         }
 
+        NdefPayloadStore.markHceSessionActive()
         return response
     }
 
@@ -150,6 +154,7 @@ class TapNdefHceService : HostApduService() {
         selectedFile = SelectedFile.NONE
         completedReadInSession = false
         sessionNdefBytes = null
+        NdefPayloadStore.markHceSessionInactive()
         Log.d(TAG, "HCE deactivated reason=$reason completed=$wasCompleted")
         if (wasCompleted) {
             NdefPayloadStore.notifyDeactivatedAfterRead()

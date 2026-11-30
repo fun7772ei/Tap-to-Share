@@ -5,6 +5,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
@@ -14,6 +16,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
 
 class TransferProtocolTest {
 
@@ -127,5 +132,210 @@ class TransferProtocolTest {
             server.stop()
             scope.cancel()
         }
+    }
+
+    @Test
+    fun tapPayloadLanOnlyJsonRoundTrip() {
+        val keyB64 = ChunkCrypto.encodeKeyBase64Url(ChunkCrypto.generateKeyBytes())
+        val original = TapPayload(
+            v = 2,
+            t = "file",
+            s = "Android Device",
+            cnt = 1,
+            total = 2048L,
+            preview = "image.jpg",
+            tok = "lanonlytoken1234",
+            key = keyB64,
+            lanIp = "192.168.11.20",
+            port = 40001,
+            p2pSsid = null,
+            p2pPass = null,
+            p2pIp = null,
+            p2pFreq = 0,
+            forceP2p = false
+        )
+
+        val parsed = TapPayload.fromJson(original.toJson())
+        assertEquals(original, parsed)
+    }
+
+    @Test
+    fun ndefPayloadStoreHceSessionBusyTracking() {
+        NdefPayloadStore.resetHceSessionState()
+        val base = 10_000_000_000L
+        assertFalse(NdefPayloadStore.isHceSessionBusy(nowNanos = base))
+
+        NdefPayloadStore.markHceSessionActive(nowNanos = base)
+        assertTrue(NdefPayloadStore.isHceSessionBusy(nowNanos = base + 100_000_000L))
+        assertTrue(NdefPayloadStore.isHceSessionBusy(nowNanos = base + 1_400_000_000L))
+        assertFalse(NdefPayloadStore.isHceSessionBusy(nowNanos = base + 1_600_000_000L))
+
+        NdefPayloadStore.markHceSessionInactive(nowNanos = base + 2_000_000_000L)
+        assertTrue(NdefPayloadStore.isHceSessionBusy(recentWindowMs = 600L, nowNanos = base + 2_300_000_000L))
+        assertFalse(NdefPayloadStore.isHceSessionBusy(recentWindowMs = 600L, nowNanos = base + 2_700_000_000L))
+    }
+
+    @Test
+    fun localFileServerStopAbortsActiveClientImmediately() = runBlocking {
+        val keyBytes = ChunkCrypto.generateKeyBytes()
+        val totalSize = 512 * 1024L
+        val items = listOf(
+            SharedItem(
+                name = "stream.bin",
+                relativeDir = "",
+                size = totalSize,
+                mime = "application/octet-stream"
+            )
+        )
+        val pipeOut = PipedOutputStream()
+        val pipeIn = PipedInputStream(pipeOut, 65536)
+        val clientStreaming = CompletableDeferred<Unit>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val serverAbortedCallbackFired = CompletableDeferred<String>()
+        val server = LocalFileServer(
+            items = items,
+            token = "tok-abort-test",
+            keyBytes = keyBytes,
+            isLargeText = false,
+            streamOpener = { pipeIn },
+            onClientAborted = { reason -> serverAbortedCallbackFired.complete(reason) }
+        )
+
+        val port = server.start(scope)
+        val producerJob = scope.launch {
+            runCatching {
+                pipeOut.write(ByteArray(1024))
+                pipeOut.flush()
+            }
+        }
+        val clientFailure = CompletableDeferred<Throwable>()
+        val clientJob = scope.launch {
+            try {
+                LocalFileClient.downloadBatch(
+                    host = "127.0.0.1",
+                    port = port,
+                    token = "tok-abort-test",
+                    keyBytes = keyBytes,
+                    bindLocalIp = null,
+                    routeName = "LAN",
+                    connectTimeoutMs = 3000
+                ) { _, writer ->
+                    clientStreaming.complete(Unit)
+                    val out = ByteArrayOutputStream()
+                    val n = writer(out)
+                    n to Unit
+                }
+            } catch (t: Throwable) {
+                clientFailure.complete(t)
+            }
+        }
+
+        try {
+            withTimeout(2000) { clientStreaming.await() }
+            delay(50)
+            assertTrue(server.hasActiveClients())
+            server.stop()
+            assertFalse(server.hasActiveClients())
+
+            val err = withTimeout(2000) { clientFailure.await() }
+            assertTrue("Expected IOException on client abort, got $err", err is IOException)
+            assertFalse("server.stop() should not trigger onClientAborted", serverAbortedCallbackFired.isCompleted)
+        } finally {
+            producerJob.cancel()
+            clientJob.cancel()
+            runCatching { pipeOut.close() }
+            runCatching { pipeIn.close() }
+            server.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun localFileServerReportsClientAbortOnReceiverCancel() = runBlocking {
+        val keyBytes = ChunkCrypto.generateKeyBytes()
+        val totalSize = 64L * 1024L * 1024L
+        val items = listOf(
+            SharedItem(
+                name = "large.bin",
+                relativeDir = "",
+                size = totalSize,
+                mime = "application/octet-stream",
+                syntheticBytes = totalSize
+            )
+        )
+        val abortedSignal = CompletableDeferred<String>()
+        val writingStarted = CompletableDeferred<Unit>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val server = LocalFileServer(
+            items = items,
+            token = "tok-client-cancel",
+            keyBytes = keyBytes,
+            isLargeText = false,
+            streamOpener = { item -> SyntheticByteInputStream(item.syntheticBytes) },
+            onClientAborted = { reason -> abortedSignal.complete(reason) }
+        )
+
+        val port = server.start(scope)
+        val clientJob = scope.launch {
+            LocalFileClient.downloadBatch(
+                host = "127.0.0.1",
+                port = port,
+                token = "tok-client-cancel",
+                keyBytes = keyBytes,
+                bindLocalIp = null,
+                routeName = "LAN",
+                connectTimeoutMs = 3000
+            ) { _, writer ->
+                val slowOut = object : java.io.OutputStream() {
+                    override fun write(b: Int) {
+                        writingStarted.complete(Unit)
+                        Thread.sleep(25)
+                    }
+
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        writingStarted.complete(Unit)
+                        Thread.sleep(25)
+                    }
+                }
+                val n = writer(slowOut)
+                n to Unit
+            }
+        }
+
+        try {
+            withTimeout(2000) { writingStarted.await() }
+            delay(50)
+            clientJob.cancel()
+            val reason = withTimeout(2500) { abortedSignal.await() }
+            assertTrue(reason.isNotBlank())
+        } finally {
+            clientJob.cancel()
+            server.stop()
+            scope.cancel()
+        }
+    }
+}
+
+private class SyntheticByteInputStream(private var remaining: Long) : java.io.InputStream() {
+    private val buf = ByteArray(65536) { 0x42 }
+    override fun read(): Int {
+        if (remaining <= 0L) return -1
+        remaining--
+        return 0x42
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (remaining <= 0L) return -1
+        val count = minOf(len.toLong(), remaining).toInt()
+        var done = 0
+        while (done < count) {
+            val chunk = minOf(count - done, buf.size)
+            System.arraycopy(buf, 0, b, off + done, chunk)
+            done += chunk
+        }
+        remaining -= count
+        return count
     }
 }

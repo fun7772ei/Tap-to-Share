@@ -70,12 +70,6 @@ class PortalRingView @JvmOverloads constructor(
         strokeWidth = UiHelpers.dpF(context, 5.2f)
     }
     private val tipGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val needleGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#B8FFFFFF")
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeWidth = UiHelpers.dpF(context, 3.2f)
-    }
 
     private val arcRect = RectF()
     private val innerRect = RectF()
@@ -279,17 +273,6 @@ class PortalRingView @JvmOverloads constructor(
         // Base crystal ring
         canvas.drawOval(arcRect, baseCrystalPaint)
         canvas.drawOval(innerRect, innerRimPaint)
-
-        // Optical top light refraction highlight
-        if (ringState != RingState.ERROR) {
-            canvas.drawLine(
-                cx,
-                cy - ringR * 0.92f,
-                cx,
-                cy - ringR * 0.14f,
-                needleGlowPaint
-            )
-        }
 
         when (ringState) {
             RingState.CONNECTING -> {

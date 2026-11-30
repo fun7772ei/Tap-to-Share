@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.net.Uri
+import android.net.wifi.p2p.WifiP2pInfo
+import android.net.wifi.p2p.WifiP2pManager
 import android.nfc.NdefMessage
 import android.nfc.NdefRecord
 import android.nfc.NfcAdapter
@@ -35,15 +37,27 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.EOFException
+import java.io.IOException
 import java.io.OutputStream
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class ReceiveActivity : AppCompatActivity() {
+
+    private class PeerDisconnectedException(message: String) : IOException(message)
 
     companion object {
         private const val TAG = "TapToShare"
@@ -62,6 +76,7 @@ class ReceiveActivity : AppCompatActivity() {
     private var nfcAdapter: NfcAdapter? = null
     private var nfcMuted = false
     private var foregroundDispatchActive = false
+    private var oplusMuteReapplyRunnable: Runnable? = null
 
     private var intentHandled = false
     private var isClosing = false
@@ -145,50 +160,87 @@ class ReceiveActivity : AppCompatActivity() {
         super.onResume()
         if (isDemoMode) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            runCatching {
-                nfcAdapter?.setDiscoveryTechnology(
-                    this,
-                    NfcAdapter.FLAG_READER_DISABLE,
-                    NfcAdapter.FLAG_LISTEN_DISABLE
-                )
-                nfcMuted = true
-            }
-        } else {
-            runCatching {
-                val adapter = nfcAdapter ?: return@runCatching
-                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                } else {
-                    PendingIntent.FLAG_UPDATE_CURRENT
+            applyMuteDiscoveryTech()
+            if (NfcBroadcastController.isOplusNfcDevice()) {
+                oplusMuteReapplyRunnable?.let { autoCloseHandler.removeCallbacks(it) }
+                val r = Runnable {
+                    oplusMuteReapplyRunnable = null
+                    if (!isDemoMode && !isFinishing) {
+                        applyMuteDiscoveryTech()
+                    }
                 }
-                val pi = PendingIntent.getActivity(
-                    this,
-                    0,
-                    Intent(this, javaClass).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                    flags
-                )
-                adapter.enableForegroundDispatch(this, pi, null, null)
-                foregroundDispatchActive = true
+                oplusMuteReapplyRunnable = r
+                autoCloseHandler.postDelayed(r, 250L)
             }
         }
+        enableForegroundDispatchIfNeeded()
     }
 
     override fun onPause() {
+        oplusMuteReapplyRunnable?.let { autoCloseHandler.removeCallbacks(it) }
+        oplusMuteReapplyRunnable = null
         if (nfcMuted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             nfcMuted = false
             runCatching { nfcAdapter?.resetDiscoveryTechnology(this) }
-        } else if (foregroundDispatchActive) {
+        }
+        if (foregroundDispatchActive) {
             foregroundDispatchActive = false
             runCatching { nfcAdapter?.disableForegroundDispatch(this) }
         }
         super.onPause()
     }
 
+    private fun applyMuteDiscoveryTech() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return
+        runCatching {
+            nfcAdapter?.setDiscoveryTechnology(
+                this,
+                NfcAdapter.FLAG_READER_DISABLE,
+                NfcAdapter.FLAG_LISTEN_DISABLE
+            )
+            nfcMuted = true
+        }
+    }
+
+    private fun enableForegroundDispatchIfNeeded() {
+        if (foregroundDispatchActive) return
+        runCatching {
+            val adapter = nfcAdapter ?: return@runCatching
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pi = PendingIntent.getActivity(
+                this,
+                9012,
+                Intent(this, javaClass).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                flags
+            )
+            adapter.enableForegroundDispatch(this, pi, null, null)
+            foregroundDispatchActive = true
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (receiveJob?.isActive == true && !hasTapToShareMimeRecord(intent)) {
+            Log.d(TAG, "Ignoring unrelated NFC intent while receive is active: ${intent.action}")
+            return
+        }
         setIntent(intent)
         intentHandled = true
         processIntent(intent)
+    }
+
+    private fun hasTapToShareMimeRecord(intent: Intent): Boolean {
+        if (intent.action != NfcAdapter.ACTION_NDEF_DISCOVERED) return false
+        return extractNdefMessages(intent)
+            .flatMap { it.records.toList() }
+            .any { rec ->
+                rec.tnf == NdefRecord.TNF_MIME_MEDIA &&
+                    String(rec.type, Charsets.US_ASCII) == NdefPayloadStore.MIME_TYPE
+            }
     }
 
     override fun onDestroy() {
@@ -521,9 +573,14 @@ class ReceiveActivity : AppCompatActivity() {
 
                 var result: BatchTransferResult<SavedFile>? = null
                 var wifiDuring = wifiBefore
+                val activeRouteTag = AtomicReference("LAN • 暗号化")
+                val lanTransferStarted = AtomicBoolean(false)
 
                 val saveHandler: suspend (ManifestItem, suspend (OutputStream) -> Long) -> Pair<Long, SavedFile?> =
                     { item, streamWriter ->
+                        if (activeRouteTag.get().startsWith("LAN")) {
+                            lanTransferStarted.set(true)
+                        }
                         if (isBenchmark && item.name == LocalFileServer.BENCHMARK_NAME) {
                             val nullOut = object : OutputStream() {
                                 override fun write(b: Int) = Unit
@@ -545,6 +602,10 @@ class ReceiveActivity : AppCompatActivity() {
                     }
 
                 val progressHandler: (TransferProgress) -> Unit = { prog ->
+                    if (activeRouteTag.get().startsWith("LAN")) {
+                        lanTransferStarted.set(true)
+                    }
+                    val routeLabel = activeRouteTag.get()
                     runOnUiThread {
                         val frac = if (prog.totalBytes > 0L) {
                             prog.transferredBytes.toFloat() / prog.totalBytes.toFloat()
@@ -553,7 +614,7 @@ class ReceiveActivity : AppCompatActivity() {
                         val label = "${prog.fileIndex + 1}/${prog.fileCount}: ${prog.fileName} • ${
                             UiHelpers.formatBytes(prog.transferredBytes)
                         } / ${UiHelpers.formatBytes(prog.totalBytes)}"
-                        stage.updateProgress(frac, speedStr, label, "AES-GCM")
+                        stage.updateProgress(frac, speedStr, label, routeLabel)
                         TransferForegroundService.updateProgress(
                             this@ReceiveActivity,
                             "Tap to Share 受信中",
@@ -564,26 +625,39 @@ class ReceiveActivity : AppCompatActivity() {
                     }
                 }
 
-                if (settings.preferLanFirst && !payload.forceP2p && !payload.lanIp.isNullOrBlank() && payload.port > 0) {
+                val hasP2pFallback = !payload.p2pSsid.isNullOrBlank() && !payload.p2pPass.isNullOrBlank()
+                val shouldTryLan = !payload.forceP2p &&
+                    !payload.lanIp.isNullOrBlank() &&
+                    payload.port > 0 &&
+                    (settings.preferLanFirst || !hasP2pFallback)
+
+                if (shouldTryLan) {
+                    val lanIp = payload.lanIp!!
+                    activeRouteTag.set("LAN • 暗号化")
+                    lanTransferStarted.set(false)
                     stage.onTransferContact("同一LAN接続を試行中...", displaySummary, "LAN")
-                    Log.d(TAG, "Trying LAN transfer")
+                    Log.d(TAG, "Trying LAN transfer (hasP2pFallback=$hasP2pFallback)")
                     val lanResult = withContext(Dispatchers.IO) {
                         try {
                             LocalFileClient.downloadBatch(
-                                host = payload.lanIp,
+                                host = lanIp,
                                 port = payload.port,
                                 token = token,
                                 keyBytes = keyBytes,
                                 bindLocalIp = null,
                                 routeName = "LAN",
-                                connectTimeoutMs = 1200,
+                                connectTimeoutMs = if (hasP2pFallback) 1200 else 3500,
                                 onProgress = progressHandler,
                                 saveHandler = saveHandler
                             )
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            Log.d(TAG, "LAN transfer failed, falling back to P2P: ${e.message}")
+                            if (lanTransferStarted.get()) {
+                                Log.w(TAG, "LAN transfer aborted after starting: ${e.message}")
+                                throw e
+                            }
+                            Log.d(TAG, "LAN transfer failed (hasP2pFallback=$hasP2pFallback): ${e.message}")
                             null
                         }
                     }
@@ -594,6 +668,12 @@ class ReceiveActivity : AppCompatActivity() {
                 }
 
                 if (result == null) {
+                    if (!hasP2pFallback) {
+                        showError(
+                            "同一Wi-Fi（LAN）経由での接続に失敗しました。両端末が同じWi-Fiに接続されているか確認してください（送信側のWi-Fi Direct準備に失敗したためLANのみで待機していました）"
+                        )
+                        return@launch
+                    }
                     val ssid = payload.p2pSsid ?: error("Missing p2pSsid")
                     val pass = payload.p2pPass ?: error("Missing p2pPass")
 
@@ -631,20 +711,23 @@ class ReceiveActivity : AppCompatActivity() {
                     if (!NetworkAddressValidator.isPrivateIpv4(targetIp)) {
                         error("不正な接続先 IP アドレスが指定されました")
                     }
+                    activeRouteTag.set("P2P • 暗号化")
                     stage.onTransferContact("受信中...", displaySummary, "P2P")
 
-                    result = withContext(Dispatchers.IO) {
-                        LocalFileClient.downloadBatch(
-                            host = targetIp,
-                            port = payload.port,
-                            token = token,
-                            keyBytes = keyBytes,
-                            bindLocalIp = conn.localP2pIpv4,
-                            routeName = "P2P",
-                            connectTimeoutMs = 8000,
-                            onProgress = progressHandler,
-                            saveHandler = saveHandler
-                        )
+                    result = withP2pDisconnectAbort {
+                        withContext(Dispatchers.IO) {
+                            LocalFileClient.downloadBatch(
+                                host = targetIp,
+                                port = payload.port,
+                                token = token,
+                                keyBytes = keyBytes,
+                                bindLocalIp = conn.localP2pIpv4,
+                                routeName = "P2P",
+                                connectTimeoutMs = 8000,
+                                onProgress = progressHandler,
+                                saveHandler = saveHandler
+                            )
+                        }
                     }
                     wifiDuring = WifiStatusChecker.capture(this@ReceiveActivity)
                     p2pController.cleanupGroup()
@@ -801,7 +884,7 @@ class ReceiveActivity : AppCompatActivity() {
                     p2pController.cleanupGroup()
                 }
                 Log.e(TAG, "Receive file failed", e)
-                showError("受信エラー: ${e.message}")
+                showError(formatReceiveError(e))
             } finally {
                 if (activeFileToken == token) {
                     activeFileToken = null
@@ -888,6 +971,60 @@ class ReceiveActivity : AppCompatActivity() {
                 .apply { clipData = clip }
         }
         runCatching { startActivity(Intent.createChooser(intent, "ファイルを共有")) }
+    }
+
+    private suspend fun <T> withP2pDisconnectAbort(block: suspend () -> T): T = coroutineScope {
+        val task = async { block() }
+        val peerDisconnected = AtomicBoolean(false)
+        val appCtx = applicationContext
+        val filter = IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (isInitialStickyBroadcast) return
+                if (intent?.action != WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION) return
+                @Suppress("DEPRECATION")
+                val info = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO, WifiP2pInfo::class.java)
+                } else {
+                    intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO)
+                }
+                if (info != null && !info.groupFormed) {
+                    Log.w(TAG, "P2P group disconnected during transfer; aborting download")
+                    peerDisconnected.set(true)
+                    task.cancel()
+                }
+            }
+        }
+        ContextCompat.registerReceiver(appCtx, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        try {
+            try {
+                task.await()
+            } catch (e: CancellationException) {
+                if (peerDisconnected.get() && currentCoroutineContext().isActive) {
+                    throw PeerDisconnectedException("送信側でキャンセルされたか、接続が切断されました")
+                }
+                throw e
+            }
+        } finally {
+            runCatching { appCtx.unregisterReceiver(receiver) }
+        }
+    }
+
+    private fun formatReceiveError(e: Exception): String {
+        return when (e) {
+            is PeerDisconnectedException -> e.message ?: "送信側でキャンセルされたか、接続が切断されました"
+            is EOFException -> "送信側でキャンセルされたか、接続が切断されました"
+            is SocketTimeoutException -> "通信がタイムアウトしました（送信側との接続が途切れました）"
+            is SocketException -> {
+                val msg = e.message.orEmpty().lowercase(Locale.US)
+                if ("abort" in msg || "reset" in msg || "closed" in msg || "broken pipe" in msg) {
+                    "送信側でキャンセルされたか、接続が切断されました"
+                } else {
+                    "受信エラー: ${e.message}"
+                }
+            }
+            else -> "受信エラー: ${e.message}"
+        }
     }
 
     private suspend fun ensureWifiPermissionSuspend(): Boolean {

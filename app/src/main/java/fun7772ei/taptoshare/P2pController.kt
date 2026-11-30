@@ -5,10 +5,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.location.LocationManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -41,51 +43,179 @@ class P2pController(context: Context) {
     companion object {
         private const val TAG = "TapToShare"
         private const val ALPHANUM = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
+        private const val CALLBACK_TIMEOUT_MS = 2_000L
+        private const val REMOVE_CALLBACK_TIMEOUT_MS = 2_500L
+        private const val ACTION_TIMEOUT_MS = 8_000L
+        private const val P2P_ENABLE_WAIT_MS = 1_500L
+        private const val GROUP_REMOVE_WAIT_MS = 2_000L
+        private val p2pMutex = Mutex()
     }
 
     private val appContext = context.applicationContext
     private val manager: WifiP2pManager? =
         appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
-    private val channel: WifiP2pManager.Channel? =
-        manager?.initialize(appContext, Looper.getMainLooper(), null)
     private val random = SecureRandom()
-    private val groupMutex = Mutex()
+
+    @Volatile
+    private var channel: WifiP2pManager.Channel? = null
+
+    @Volatile
+    private var channelDisconnected = false
+
+    @Volatile
+    private var closed = false
+
+    @Volatile
+    private var hasTouchedP2p = false
+
+    private val channelListener = WifiP2pManager.ChannelListener {
+        if (closed) return@ChannelListener
+        channelDisconnected = true
+        Log.w(TAG, "WifiP2p channel disconnected")
+    }
+
+    init {
+        channel = manager?.initialize(appContext, Looper.getMainLooper(), channelListener)
+    }
 
     val isSupported: Boolean
-        get() = manager != null && channel != null
+        get() = manager != null && (channel != null || !closed)
 
     private fun requireP2p(): Pair<WifiP2pManager, WifiP2pManager.Channel> {
+        if (closed) {
+            throw IllegalStateException("P2pController is already closed")
+        }
         val mgr = manager ?: throw IllegalStateException("この端末は Wi-Fi Direct に対応していません")
+        if (channel == null || channelDisconnected) {
+            runCatching { channel?.close() }
+            channelDisconnected = false
+            channel = mgr.initialize(appContext, Looper.getMainLooper(), channelListener)
+        }
         val ch = channel ?: throw IllegalStateException("Wi-Fi Direct の初期化に失敗しました")
         return mgr to ch
     }
 
+    private suspend fun ensureP2pEnabled() {
+        val filter = IntentFilter(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+        val sticky = runCatching { appContext.registerReceiver(null, filter) }.getOrNull() ?: return
+        val state = sticky.getIntExtra(
+            WifiP2pManager.EXTRA_WIFI_STATE,
+            WifiP2pManager.WIFI_P2P_STATE_ENABLED
+        )
+        if (state == WifiP2pManager.WIFI_P2P_STATE_ENABLED) return
+
+        val enabledSignal = CompletableDeferred<Unit>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION) {
+                    val s = intent.getIntExtra(
+                        WifiP2pManager.EXTRA_WIFI_STATE,
+                        WifiP2pManager.WIFI_P2P_STATE_DISABLED
+                    )
+                    if (s == WifiP2pManager.WIFI_P2P_STATE_ENABLED) {
+                        enabledSignal.complete(Unit)
+                    }
+                }
+            }
+        }
+        ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        try {
+            val ok = withTimeoutOrNull(P2P_ENABLE_WAIT_MS) {
+                enabledSignal.await()
+                true
+            } ?: false
+            if (!ok) {
+                throw IllegalStateException("Wi-Fi Direct が無効になっています（Wi-Fi を一度オフ→オンして再試行してください）")
+            }
+        } finally {
+            runCatching { appContext.unregisterReceiver(receiver) }
+        }
+    }
+
+    private suspend fun ensureNoActiveGroup(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        timeoutMs: Long = GROUP_REMOVE_WAIT_MS
+    ) {
+        val existingGroup = requestGroupInfoSuspend(mgr, ch)
+        val existingInfo = requestConnectionInfoSuspend(mgr, ch)
+        if (existingGroup != null || existingInfo?.groupFormed == true) {
+            removeGroupWithLog(mgr, ch)
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                delay(150)
+                val g = requestGroupInfoSuspend(mgr, ch)
+                val i = requestConnectionInfoSuspend(mgr, ch)
+                if (g == null && i?.groupFormed != true) {
+                    return
+                }
+            }
+            Log.w(TAG, "Timed out waiting for existing P2P group teardown")
+        } else {
+            cancelConnectQuietly(mgr, ch)
+        }
+    }
+
     @SuppressLint("MissingPermission")
-    suspend fun createDirectGroup(): P2pGroupInfo = groupMutex.withLock {
-        val (mgr, ch) = requireP2p()
-        cancelConnectQuietly(mgr, ch)
-        removeGroupQuietly(mgr, ch)
-        delay(200)
+    suspend fun createDirectGroup(): P2pGroupInfo = p2pMutex.withLock {
+        hasTouchedP2p = true
+        ensureP2pEnabled()
+        var (mgr, ch) = requireP2p()
+        ensureNoActiveGroup(mgr, ch)
 
         val suffix = randomChars(2)
         val ssid = "DIRECT-$suffix-TapShare"
         val pass = randomChars(10)
 
-        val config = WifiP2pConfig.Builder()
-            .setNetworkName(ssid)
-            .setPassphrase(pass)
-            .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
-            .enablePersistentMode(false)
-            .build()
+        val attempts: List<Pair<String, WifiP2pConfig?>> = listOf(
+            "custom_auto" to WifiP2pConfig.Builder()
+                .setNetworkName(ssid)
+                .setPassphrase(pass)
+                .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
+                .enablePersistentMode(false)
+                .build(),
+            "custom_2ghz" to WifiP2pConfig.Builder()
+                .setNetworkName(ssid)
+                .setPassphrase(pass)
+                .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
+                .enablePersistentMode(false)
+                .build(),
+            "os_default" to null
+        )
 
-        try {
-            callCreateGroup(mgr, ch, config)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "createGroup attempt 1 failed: ${e.message}; retrying")
-            delay(500)
-            callCreateGroup(mgr, ch, config)
+        var lastError: Exception? = null
+        for ((index, attempt) in attempts.withIndex()) {
+            val (label, config) = attempt
+            try {
+                callCreateGroup(mgr, ch, config)
+                lastError = null
+                break
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                Log.w(TAG, "createGroup ($label) failed: ${e.message}")
+                if (index < attempts.lastIndex) {
+                    ensureNoActiveGroup(mgr, ch, timeoutMs = 1_500L)
+                    delay(400)
+                    val refreshed = requireP2p()
+                    mgr = refreshed.first
+                    ch = refreshed.second
+                }
+            }
+        }
+
+        if (lastError != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+                if (lm?.isLocationEnabled == false) {
+                    throw IllegalStateException(
+                        "${lastError.message ?: "createGroup failed"}（一部端末では位置情報をオンにすると改善する場合があります）",
+                        lastError
+                    )
+                }
+            }
+            throw lastError
         }
 
         withTimeout(10_000) {
@@ -93,12 +223,14 @@ class P2pController(context: Context) {
                 val group = requestGroupInfoSuspend(mgr, ch)
                 val info = requestConnectionInfoSuspend(mgr, ch)
                 if (group != null && info != null && info.groupFormed) {
-                    val goIp = info.groupOwnerAddress?.hostAddress ?: "192.168.49.1"
-                    val actualSsid = group.networkName ?: ssid
-                    val actualPass = group.passphrase ?: pass
-                    val freq = group.frequency
-                    Log.d(TAG, "P2P GO active freq=$freq")
-                    return@withTimeout P2pGroupInfo(actualSsid, actualPass, freq, goIp)
+                    val actualSsid = group.networkName?.takeIf { it.isNotBlank() }
+                    val actualPass = group.passphrase?.takeIf { it.isNotBlank() }
+                    if (actualSsid != null && actualPass != null) {
+                        val goIp = info.groupOwnerAddress?.hostAddress ?: "192.168.49.1"
+                        val freq = group.frequency
+                        Log.d(TAG, "P2P GO active freq=$freq")
+                        return@withTimeout P2pGroupInfo(actualSsid, actualPass, freq, goIp)
+                    }
                 }
                 delay(200)
             }
@@ -113,13 +245,14 @@ class P2pController(context: Context) {
         passphrase: String,
         frequency: Int = 0
     ): P2pClientConnection {
-        val (mgr, ch) = requireP2p()
+        hasTouchedP2p = true
+        ensureP2pEnabled()
         val startMs = System.currentTimeMillis()
-        groupMutex.withLock {
-            cancelConnectQuietly(mgr, ch)
-            removeGroupQuietly(mgr, ch)
+        val (mgr, ch) = p2pMutex.withLock {
+            val pair = requireP2p()
+            ensureNoActiveGroup(pair.first, pair.second)
+            pair
         }
-        delay(200)
 
         val connectedSignal = CompletableDeferred<Unit>()
         val receiver = object : BroadcastReceiver() {
@@ -171,11 +304,11 @@ class P2pController(context: Context) {
                     if (info != null && info.groupFormed && info.groupOwnerAddress != null) {
                         val goIp = info.groupOwnerAddress!!.hostAddress ?: "192.168.49.1"
                         // Wait briefly for local p2p interface IP assignment
-                        var localP2pIp = WifiStatusChecker.findInterfaceIpv4("p2p")
+                        var localP2pIp = WifiStatusChecker.findP2pIpv4()
                         var tries = 0
-                        while (localP2pIp == null && tries < 10) {
+                        while (localP2pIp == null && tries < 25) {
                             delay(100)
-                            localP2pIp = WifiStatusChecker.findInterfaceIpv4("p2p")
+                            localP2pIp = WifiStatusChecker.findP2pIpv4()
                             tries++
                         }
                         val elapsed = System.currentTimeMillis() - startMs
@@ -199,38 +332,55 @@ class P2pController(context: Context) {
         }
     }
 
-    suspend fun cleanupGroup() = groupMutex.withLock {
-        val mgr = manager ?: return@withLock
-        val ch = channel ?: return@withLock
-        cancelConnectQuietly(mgr, ch)
-        removeGroupQuietly(mgr, ch)
+    suspend fun cleanupGroup() {
+        if (!hasTouchedP2p) return
+        p2pMutex.withLock {
+            if (closed) return@withLock
+            val mgr = manager ?: return@withLock
+            val ch = channel ?: return@withLock
+            ensureNoActiveGroup(mgr, ch, timeoutMs = 1_500L)
+            hasTouchedP2p = false
+        }
     }
 
     fun close() {
+        closed = true
         try {
             channel?.close()
         } catch (_: Exception) {
         }
+        channel = null
     }
 
     @SuppressLint("MissingPermission")
     private suspend fun callCreateGroup(
         mgr: WifiP2pManager,
         ch: WifiP2pManager.Channel,
-        config: WifiP2pConfig
+        config: WifiP2pConfig?
     ) {
-        suspendCancellableCoroutine { cont ->
-            mgr.createGroup(ch, config, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    if (cont.isActive) cont.resume(Unit)
-                }
+        val completed = withTimeoutOrNull(ACTION_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                val listener = object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
 
-                override fun onFailure(reason: Int) {
-                    if (cont.isActive) {
-                        cont.resumeWithException(IllegalStateException("createGroup failed reason=$reason"))
+                    override fun onFailure(reason: Int) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(IllegalStateException("createGroup failed reason=$reason"))
+                        }
                     }
                 }
-            })
+                if (config != null) {
+                    mgr.createGroup(ch, config, listener)
+                } else {
+                    mgr.createGroup(ch, listener)
+                }
+            }
+        }
+        if (completed == null) {
+            channelDisconnected = true
+            throw IllegalStateException("createGroup timed out")
         }
     }
 
@@ -240,18 +390,24 @@ class P2pController(context: Context) {
         ch: WifiP2pManager.Channel,
         config: WifiP2pConfig
     ) {
-        suspendCancellableCoroutine { cont ->
-            mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    if (cont.isActive) cont.resume(Unit)
-                }
-
-                override fun onFailure(reason: Int) {
-                    if (cont.isActive) {
-                        cont.resumeWithException(IllegalStateException("connect failed reason=$reason"))
+        val completed = withTimeoutOrNull(ACTION_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        if (cont.isActive) cont.resume(Unit)
                     }
-                }
-            })
+
+                    override fun onFailure(reason: Int) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(IllegalStateException("connect failed reason=$reason"))
+                        }
+                    }
+                })
+            }
+        }
+        if (completed == null) {
+            channelDisconnected = true
+            throw IllegalStateException("connect timed out")
         }
     }
 
@@ -260,42 +416,56 @@ class P2pController(context: Context) {
         mgr: WifiP2pManager,
         ch: WifiP2pManager.Channel
     ) {
-        suspendCancellableCoroutine { cont ->
-            try {
-                mgr.cancelConnect(ch, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() {
-                        if (cont.isActive) cont.resume(Unit)
-                    }
+        val done = withTimeoutOrNull(CALLBACK_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    mgr.cancelConnect(ch, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() {
+                            if (cont.isActive) cont.resume(Unit)
+                        }
 
-                    override fun onFailure(reason: Int) {
-                        if (cont.isActive) cont.resume(Unit)
-                    }
-                })
-            } catch (_: Exception) {
-                if (cont.isActive) cont.resume(Unit)
+                        override fun onFailure(reason: Int) {
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+                    })
+                } catch (_: Exception) {
+                    if (cont.isActive) cont.resume(Unit)
+                }
             }
+        }
+        if (done == null) {
+            channelDisconnected = true
+            Log.w(TAG, "cancelConnect timed out")
         }
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun removeGroupQuietly(
+    private suspend fun removeGroupWithLog(
         mgr: WifiP2pManager,
         ch: WifiP2pManager.Channel
     ) {
-        suspendCancellableCoroutine { cont ->
-            try {
-                mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() {
-                        if (cont.isActive) cont.resume(Unit)
-                    }
+        val done = withTimeoutOrNull(REMOVE_CALLBACK_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() {
+                            if (cont.isActive) cont.resume(Unit)
+                        }
 
-                    override fun onFailure(reason: Int) {
-                        if (cont.isActive) cont.resume(Unit)
-                    }
-                })
-            } catch (_: Exception) {
-                if (cont.isActive) cont.resume(Unit)
+                        override fun onFailure(reason: Int) {
+                            Log.w(TAG, "removeGroup failed reason=$reason")
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+                    })
+                } catch (e: Exception) {
+                    Log.w(TAG, "removeGroup threw: ${e.message}")
+                    if (cont.isActive) cont.resume(Unit)
+                }
             }
+        }
+        if (done == null) {
+            channelDisconnected = true
+            Log.w(TAG, "removeGroup timed out")
         }
     }
 
@@ -304,22 +474,40 @@ class P2pController(context: Context) {
         mgr: WifiP2pManager,
         ch: WifiP2pManager.Channel
     ): WifiP2pGroup? {
-        return suspendCancellableCoroutine { cont ->
-            mgr.requestGroupInfo(ch) { group ->
-                if (cont.isActive) cont.resume(group)
+        var timedOut = true
+        val res = withTimeoutOrNull(CALLBACK_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                mgr.requestGroupInfo(ch) { group ->
+                    timedOut = false
+                    if (cont.isActive) cont.resume(group)
+                }
             }
         }
+        if (timedOut) {
+            channelDisconnected = true
+            Log.w(TAG, "requestGroupInfo timed out")
+        }
+        return res
     }
 
     private suspend fun requestConnectionInfoSuspend(
         mgr: WifiP2pManager,
         ch: WifiP2pManager.Channel
     ): WifiP2pInfo? {
-        return suspendCancellableCoroutine { cont ->
-            mgr.requestConnectionInfo(ch) { info ->
-                if (cont.isActive) cont.resume(info)
+        var timedOut = true
+        val res = withTimeoutOrNull(CALLBACK_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                mgr.requestConnectionInfo(ch) { info ->
+                    timedOut = false
+                    if (cont.isActive) cont.resume(info)
+                }
             }
         }
+        if (timedOut) {
+            channelDisconnected = true
+            Log.w(TAG, "requestConnectionInfo timed out")
+        }
+        return res
     }
 
     private fun randomChars(len: Int): String {
